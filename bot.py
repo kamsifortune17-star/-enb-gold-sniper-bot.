@@ -1,5 +1,6 @@
 import os
 import json
+import time
 from pathlib import Path
 import pandas as pd
 import yfinance as yf
@@ -494,8 +495,14 @@ def main():
     remember_signal(state, key)
     print(f"{side} sniper signal sent successfully.")
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception as exc:
-        print(f"BOT ERROR: {type(exc).__name__}: {exc}")
-        raise
+    print("ENB GOLD SNIPER — CONTINUOUS MODE")
+    print("Market checks scheduled every 60 seconds.")
+
+    while True:
+        try:
+            main()
+        except Exception as exc:
+            print(f"BOT ERROR: {type(exc).__name__}: {exc}")
+
+        print("Next market check in 60 seconds.")
+        time.sleep(60)
