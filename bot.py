@@ -1,174 +1,117 @@
 import os
 import json
-import time
 from pathlib import Path
-
 import pandas as pd
 import yfinance as yf
 import requests
 
-# ============================================================
-# ENB GOLD SNIPER
-# M5 + M15 + M30 + 2H + 4H
-#
-# Signal-only. Trades are executed manually by the user.
-# Yahoo Finance GC=F is gold futures, NOT the broker's exact
-# XAUUSD feed. Always verify prices on the broker's chart.
-# ============================================================
+# ENB TRADING AI - one scan per run; schedule GitHub Actions every 5 minutes.
+# Yahoo GC=F is futures data, not the broker's exact XAUUSD feed.
+# Signals are for manual verification and execution only.
 
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
-
 SYMBOL = "GC=F"
 STATE_FILE = Path("state.json")
 
-# The user's working convention: 1 pip = 0.10 price units.
-# Verify this against your broker before trading.
+# User's convention: 1 pip = 0.10 gold price units.
 PIP_SIZE = 0.10
 PRICE_BUFFER = 0.10
-
 SWEEP_LOOKBACK = 10
 ENGULF_SEARCH_BARS = 6
-MAX_SETUP_AGE_BARS = 2
 MAX_ENTRY_DISTANCE = 1.00
+MAX_SENT_SIGNALS = 200
 
-# Each setup timeframe is scanned independently.
-# M5 retains the original M15 structure filter.
 TIMEFRAMES = {
-    "M5": {"minutes": 5, "data_interval": "5m", "period": "60d"},
-    "M15": {"minutes": 15, "data_interval": "15m", "period": "60d"},
-    "M30": {"minutes": 30, "data_interval": "30m", "period": "60d"},
-    "2H": {"minutes": 120, "data_interval": "60m", "period": "60d"},
-    "4H": {"minutes": 240, "data_interval": "60m", "period": "60d"},
+    "M5":  {"interval": "5m",  "minutes": 5,   "bias": "M15"},
+    "M15": {"interval": "15m", "minutes": 15,  "bias": "M30"},
+    "M30": {"interval": "30m", "minutes": 30,  "bias": "2H"},
+    "2H":  {"interval": "2h",  "minutes": 120, "bias": "4H"},
+    "4H":  {"interval": "4h",  "minutes": 240, "bias": "4H"},
 }
 
 
-# ============================================================
-# MARKET DATA
-# ============================================================
-
-def _rows_to_candles(df, timestamp_is_bar_end=False, minutes=1):
+def clean_ohlc(df):
     if df is None or df.empty:
-        raise RuntimeError("Yahoo Finance returned no market data.")
-
-    df = df[~df.index.duplicated(keep="last")].sort_index()
-
-    now = (
-        pd.Timestamp.now(tz=df.index.tz)
-        if df.index.tz is not None
-        else pd.Timestamp.now()
+        return pd.DataFrame()
+    return df[~df.index.duplicated(keep="last")].sort_index().dropna(
+        subset=["Open", "High", "Low", "Close"]
     )
 
-    if timestamp_is_bar_end:
-        df = df.loc[df.index <= now]
-    else:
-        candle_end = df.index + pd.Timedelta(minutes=minutes)
-        df = df.loc[candle_end <= now]
 
-    if len(df) < 30:
-        raise RuntimeError(
-            f"Insufficient completed candles: {len(df)}."
-        )
-
-    candles = []
-    for timestamp, row in df.iterrows():
-        candles.append({
+def to_candles(df):
+    return [
+        {
             "time": timestamp.isoformat(),
             "open": float(row["Open"]),
             "high": float(row["High"]),
             "low": float(row["Low"]),
             "close": float(row["Close"]),
-        })
-
-    latest = candles[-1]
-    print(
-        f"{len(candles)} completed candles | {latest['time']} | "
-        f"O={latest['open']:.2f} H={latest['high']:.2f} "
-        f"L={latest['low']:.2f} C={latest['close']:.2f}"
-    )
-    return candles
+        }
+        for timestamp, row in df.iterrows()
+    ]
 
 
-def get_candles(timeframe):
-    config = TIMEFRAMES[timeframe]
+def get_yahoo_data():
     ticker = yf.Ticker(SYMBOL)
+    data = {}
 
-    if timeframe in ("2H", "4H"):
-        hourly = ticker.history(
-            period=config["period"],
-            interval="60m",
-            auto_adjust=False,
-            actions=False,
-        )
-        if hourly is None or hourly.empty:
-            raise RuntimeError(f"No hourly data available for {timeframe}.")
+    # M1 is used for post-setup rejection confirmation.
+    one_min = clean_ohlc(ticker.history(
+        period="5d", interval="1m", auto_adjust=False, actions=False
+    ))
+    if not one_min.empty:
+        now = pd.Timestamp.now(tz=one_min.index.tz) if one_min.index.tz else pd.Timestamp.now()
+        one_min = one_min.loc[
+            (one_min.index + pd.Timedelta(minutes=1)) <= now
+        ]
+    data["M1"] = to_candles(one_min)
 
-        hourly = hourly[~hourly.index.duplicated(keep="last")].sort_index()
-        rule = "2h" if timeframe == "2H" else "4h"
+    # Native Yahoo data for M5, M15 and M30.
+    for label, interval in (("M5", "5m"), ("M15", "15m"), ("M30", "30m")):
+        df = clean_ohlc(ticker.history(
+            period="60d", interval=interval,
+            auto_adjust=False, actions=False
+        ))
+        if not df.empty:
+            now = pd.Timestamp.now(tz=df.index.tz) if df.index.tz else pd.Timestamp.now()
+            minutes = TIMEFRAMES[label]["minutes"]
+            df = df.loc[
+                (df.index + pd.Timedelta(minutes=minutes)) <= now
+            ]
+        data[label] = to_candles(df)
 
-        # Build higher-timeframe candles from hourly candles.
-        # Labels mark the end of each resampled candle.
-        # Count source candles so an unfinished/partial 2H or 4H
-        # bucket is not mistaken for a completed higher-timeframe bar.
+    # Construct 2H and 4H from hourly Yahoo candles.
+    hourly = clean_ohlc(ticker.history(
+        period="730d", interval="1h", auto_adjust=False, actions=False
+    ))
+    for label, hours in (("2H", 2), ("4H", 4)):
+        if hourly.empty:
+            data[label] = []
+            continue
         resampled = hourly.resample(
-            rule,
-            closed="left",
-            label="right",
+            f"{hours}h", label="left", closed="left"
         ).agg({
-            "Open": "first",
-            "High": "max",
-            "Low": "min",
-            "Close": "last",
-            "Volume": "sum",
-        })
-        counts = hourly["Close"].resample(
-            rule,
-            closed="left",
-            label="right",
-        ).count()
-        expected_count = 2 if timeframe == "2H" else 4
-        resampled = resampled.loc[counts == expected_count]
-        resampled = resampled.dropna(
-            subset=["Open", "High", "Low", "Close"]
-        )
+            "Open": "first", "High": "max", "Low": "min",
+            "Close": "last", "Volume": "sum",
+        }).dropna(subset=["Open", "High", "Low", "Close"])
+        now = pd.Timestamp.now(tz=resampled.index.tz) if resampled.index.tz else pd.Timestamp.now()
+        resampled = resampled.loc[
+            (resampled.index + pd.Timedelta(hours=hours)) <= now
+        ]
+        data[label] = to_candles(resampled)
 
-        return _rows_to_candles(
-            resampled,
-            timestamp_is_bar_end=True,
-            minutes=config["minutes"],
-        )
+    for label in ("M1", "M5", "M15", "M30", "2H", "4H"):
+        candles = data.get(label, [])
+        if candles:
+            print(
+                f"{label}: {len(candles)} completed candles; "
+                f"latest close={candles[-1]['close']:.2f}"
+            )
+        else:
+            print(f"{label}: no completed candles available")
+    return data
 
-    df = ticker.history(
-        period=config["period"],
-        interval=config["data_interval"],
-        auto_adjust=False,
-        actions=False,
-    )
-    return _rows_to_candles(
-        df,
-        timestamp_is_bar_end=False,
-        minutes=config["minutes"],
-    )
-
-
-def get_m1_candles():
-    ticker = yf.Ticker(SYMBOL)
-    df = ticker.history(
-        period="7d",
-        interval="1m",
-        auto_adjust=False,
-        actions=False,
-    )
-    return _rows_to_candles(
-        df,
-        timestamp_is_bar_end=False,
-        minutes=1,
-    )
-
-
-# ============================================================
-# STATE / DUPLICATE PROTECTION
-# ============================================================
 
 def load_state():
     if not STATE_FILE.exists():
@@ -184,25 +127,19 @@ def save_state(state):
     STATE_FILE.write_text(json.dumps(state, indent=2))
 
 
-def already_sent(state, signal_key):
+def already_sent(state, key):
+    sent = state.get("sent_signals", [])
+    return key in sent if isinstance(sent, list) else False
+
+
+def remember_signal(state, key):
     sent = state.get("sent_signals", [])
     if not isinstance(sent, list):
         sent = []
-    return signal_key in sent
-
-
-def remember_signal(state, signal_key):
-    sent = state.get("sent_signals", [])
-    if not isinstance(sent, list):
-        sent = []
-    sent.append(signal_key)
-    state["sent_signals"] = sent[-300:]
+    sent.append(key)
+    state["sent_signals"] = sent[-MAX_SENT_SIGNALS:]
     save_state(state)
 
-
-# ============================================================
-# CANDLE PATTERNS
-# ============================================================
 
 def engulfing(candle, previous):
     bullish = (
@@ -228,18 +165,15 @@ def rejection_confirmation(candle, side):
     candle_range = candle["high"] - candle["low"]
     if candle_range <= 0:
         return False
-
     body = abs(candle["close"] - candle["open"])
     upper_wick = candle["high"] - max(candle["open"], candle["close"])
     lower_wick = min(candle["open"], candle["close"]) - candle["low"]
-
     if side == "BUY":
         return (
             candle["close"] > candle["open"]
             and lower_wick >= body * 0.5
             and candle["close"] >= candle["low"] + candle_range * 0.60
         )
-
     return (
         candle["close"] < candle["open"]
         and upper_wick >= body * 0.5
@@ -247,120 +181,73 @@ def rejection_confirmation(candle, side):
     )
 
 
-# ============================================================
-# MARKET STRUCTURE
-# ============================================================
-
 def swing_points(candles, radius=2):
-    highs = []
-    lows = []
-
+    highs, lows = [], []
     for i in range(radius, len(candles) - radius):
         candle = candles[i]
-        high_values = [
+        other_highs = [
             candles[j]["high"]
-            for j in range(i - radius, i + radius + 1)
-            if j != i
+            for j in range(i - radius, i + radius + 1) if j != i
         ]
-        low_values = [
+        other_lows = [
             candles[j]["low"]
-            for j in range(i - radius, i + radius + 1)
-            if j != i
+            for j in range(i - radius, i + radius + 1) if j != i
         ]
-
-        if all(candle["high"] > value for value in high_values):
+        if all(candle["high"] > value for value in other_highs):
             highs.append((i, candle["high"]))
-        if all(candle["low"] < value for value in low_values):
+        if all(candle["low"] < value for value in other_lows):
             lows.append((i, candle["low"]))
-
     return highs, lows
 
 
 def market_structure(candles):
     highs, lows = swing_points(candles)
-
     if len(highs) < 2 or len(lows) < 2:
         return "UNKNOWN"
-
-    higher_highs = highs[-1][1] > highs[-2][1]
-    higher_lows = lows[-1][1] > lows[-2][1]
-    lower_highs = highs[-1][1] < highs[-2][1]
-    lower_lows = lows[-1][1] < lows[-2][1]
-
-    if higher_highs and higher_lows:
+    hh = highs[-1][1] > highs[-2][1]
+    hl = lows[-1][1] > lows[-2][1]
+    lh = highs[-1][1] < highs[-2][1]
+    ll = lows[-1][1] < lows[-2][1]
+    if hh and hl:
         return "BULLISH"
-    if lower_highs and lower_lows:
+    if lh and ll:
         return "BEARISH"
     return "RANGING"
 
 
-# ============================================================
-# LIQUIDITY SWEEP
-# ============================================================
-
 def find_sweep(candles, side, before_index):
     earliest = max(1, before_index - SWEEP_LOOKBACK)
-
     for i in range(before_index - 1, earliest - 1, -1):
-        start = max(0, i - SWEEP_LOOKBACK)
-        history = candles[start:i]
+        history = candles[max(0, i - SWEEP_LOOKBACK):i]
         if len(history) < 5:
             continue
-
         candle = candles[i]
-
         if side == "BUY":
-            previous_low = min(item["low"] for item in history)
-            if candle["low"] < previous_low and candle["close"] > previous_low:
-                return {
-                    "index": i,
-                    "level": previous_low,
-                    "time": candle["time"],
-                }
+            level = min(item["low"] for item in history)
+            if candle["low"] < level and candle["close"] > level:
+                return {"index": i, "level": level, "time": candle["time"]}
         else:
-            previous_high = max(item["high"] for item in history)
-            if candle["high"] > previous_high and candle["close"] < previous_high:
-                return {
-                    "index": i,
-                    "level": previous_high,
-                    "time": candle["time"],
-                }
-
+            level = max(item["high"] for item in history)
+            if candle["high"] > level and candle["close"] < level:
+                return {"index": i, "level": level, "time": candle["time"]}
     return None
 
-
-# ============================================================
-# ORDER BLOCK
-# ============================================================
 
 def find_order_block(candles, sweep_index, signal_index, side):
-    start = max(0, sweep_index)
-
-    for i in range(signal_index - 1, start - 1, -1):
+    for i in range(signal_index - 1, sweep_index - 1, -1):
         candle = candles[i]
-
         if side == "BUY" and candle["close"] < candle["open"]:
             return {
-                "low": candle["low"],
-                "high": candle["open"],
-                "time": candle["time"],
-                "index": i,
+                "low": candle["low"], "high": candle["open"],
+                "time": candle["time"], "index": i,
             }
-
         if side == "SELL" and candle["close"] > candle["open"]:
             return {
-                "low": candle["open"],
-                "high": candle["high"],
-                "time": candle["time"],
-                "index": i,
+                "low": candle["open"], "high": candle["high"],
+                "time": candle["time"], "index": i,
             }
-
     return None
 
-
-# ============================================================
-# TELEGRAM
-# ============================================================
 
 def send_telegram(message):
     response = requests.post(
@@ -369,26 +256,21 @@ def send_telegram(message):
         timeout=20,
     )
     response.raise_for_status()
-
-    result = response.json()
-    if not result.get("ok"):
+    if not response.json().get("ok"):
         raise RuntimeError("Telegram rejected the message.")
 
 
 def format_signal(timeframe, side, entry, sl, tp1, tp2, tp3):
     if side == "BUY":
-        sl_distance = entry - sl
-        tp1_distance = tp1 - entry
-        tp2_distance = tp2 - entry
-        tp3_distance = tp3 - entry
+        sl_pips = round((entry - sl) / PIP_SIZE)
+        tp1_pips = round((tp1 - entry) / PIP_SIZE)
+        tp2_pips = round((tp2 - entry) / PIP_SIZE)
+        tp3_pips = round((tp3 - entry) / PIP_SIZE)
     else:
-        sl_distance = sl - entry
-        tp1_distance = entry - tp1
-        tp2_distance = entry - tp2
-        tp3_distance = entry - tp3
-
-    def pips(distance):
-        return int(round(distance / PIP_SIZE))
+        sl_pips = round((sl - entry) / PIP_SIZE)
+        tp1_pips = round((entry - tp1) / PIP_SIZE)
+        tp2_pips = round((entry - tp2) / PIP_SIZE)
+        tp3_pips = round((entry - tp3) / PIP_SIZE)
 
     return (
         f"ENB TRADING AI - {timeframe}\n\n"
@@ -396,263 +278,143 @@ def format_signal(timeframe, side, entry, sl, tp1, tp2, tp3):
         f"Symbol: XAUUSD\n"
         f"Side: {side}\n\n"
         f"Entry: {entry:.2f}\n"
-        f"SL: {sl:.2f} ({pips(sl_distance)} pips)\n"
-        f"TP1: {tp1:.2f} ({pips(tp1_distance)} pips)\n"
-        f"TP2: {tp2:.2f} ({pips(tp2_distance)} pips)\n"
-        f"TP3: {tp3:.2f} ({pips(tp3_distance)} pips)\n\n"
+        f"SL: {sl:.2f} ({sl_pips} pips)\n"
+        f"TP1: {tp1:.2f} ({tp1_pips} pips)\n"
+        f"TP2: {tp2:.2f} ({tp2_pips} pips)\n"
+        f"TP3: {tp3:.2f} ({tp3_pips} pips)\n\n"
         f"Data: Yahoo Finance GC=F"
     )
 
 
-# ============================================================
-# SETUP SEARCH
-# ============================================================
-
-def find_latest_setup(setup_candles, structure_candles, m1, timeframe):
-    trend = market_structure(structure_candles)
-    print(f"{timeframe} market structure: {trend}")
-
-    if trend not in ("BULLISH", "BEARISH"):
-        print(f"{timeframe}: rejected because structure is not directional.")
+def find_latest_setup(candles, bias_candles, m1, timeframe):
+    if len(candles) < 30 or len(bias_candles) < 30 or len(m1) < 10:
+        print(f"{timeframe}: insufficient candles; skipping.")
         return None
 
+    trend = market_structure(bias_candles)
+    print(f"{timeframe} structure bias: {trend}")
+    if trend not in ("BULLISH", "BEARISH"):
+        return None
     expected_side = "BUY" if trend == "BULLISH" else "SELL"
-    latest_index = len(setup_candles) - 1
+
+    latest_index = len(candles) - 1
     first_index = max(1, latest_index - ENGULF_SEARCH_BARS + 1)
-    timeframe_minutes = TIMEFRAMES[timeframe]["minutes"]
-    # Preserve the original M5 freshness window. Other timeframes
-    # may use up to two completed setup-timeframe bars.
-    max_age_minutes = (
-        20 if timeframe == "M5"
-        else MAX_SETUP_AGE_BARS * timeframe_minutes
-    )
+    tf_minutes = TIMEFRAMES[timeframe]["minutes"]
 
     for signal_index in range(latest_index, first_index - 1, -1):
-        signal = setup_candles[signal_index]
-        previous = setup_candles[signal_index - 1]
-        side = engulfing(signal, previous)
-
-        if side is None:
-            continue
-
+        signal = candles[signal_index]
+        side = engulfing(signal, candles[signal_index - 1])
         if side != expected_side:
-            print(
-                f"{timeframe}: rejected engulfing direction {side}; "
-                f"structure is {trend}."
-            )
             continue
 
-        print(f"{timeframe}: candidate {side} engulfing at {signal['time']}.")
-
-        sweep = find_sweep(setup_candles, side, signal_index)
+        sweep = find_sweep(candles, side, signal_index)
         if sweep is None:
-            print(f"{timeframe}: rejected; no preceding liquidity sweep.")
             continue
-
         signal_time = pd.Timestamp(signal["time"])
         sweep_time = pd.Timestamp(sweep["time"])
-
         if sweep_time >= signal_time:
-            print(f"{timeframe}: rejected; sweep did not precede confirmation.")
             continue
 
-        now = (
-            pd.Timestamp.now(tz=signal_time.tz)
-            if signal_time.tz is not None
-            else pd.Timestamp.now()
-        )
+        now = pd.Timestamp.now(tz=signal_time.tz) if signal_time.tz else pd.Timestamp.now()
         age_minutes = (now - signal_time).total_seconds() / 60
-
-        if age_minutes < 0 or age_minutes > max_age_minutes:
-            print(
-                f"{timeframe}: rejected; setup age is "
-                f"{age_minutes:.1f} minutes."
-            )
+        if age_minutes < 0 or age_minutes > tf_minutes * 2:
             continue
 
-        ob = find_order_block(
-            setup_candles,
-            sweep["index"],
-            signal_index,
-            side,
-        )
+        ob = find_order_block(candles, sweep["index"], signal_index, side)
         if ob is None:
-            print(f"{timeframe}: rejected; no suitable order block.")
             continue
 
         confirmation = None
-
         for candle in reversed(m1):
             candle_time = pd.Timestamp(candle["time"])
-
             if candle_time <= signal_time:
                 break
-
-            touched = (
-                candle["low"] <= ob["high"]
-                and candle["high"] >= ob["low"]
-            )
-
+            touched = candle["low"] <= ob["high"] and candle["high"] >= ob["low"]
             if touched and rejection_confirmation(candle, side):
                 confirmation = candle
                 break
-
-        if confirmation is None:
-            print(
-                f"{timeframe}: waiting for post-setup M1 rejection "
-                "inside the order-block zone."
-            )
-            continue
-
-        return {
-            "side": side,
-            "signal": signal,
-            "sweep": sweep,
-            "ob": ob,
-            "confirmation": confirmation,
-            "trend": trend,
-        }
-
+        if confirmation is not None:
+            return {
+                "side": side, "signal": signal, "sweep": sweep,
+                "ob": ob, "confirmation": confirmation, "trend": trend,
+            }
     print(f"{timeframe}: no fresh fully confirmed setup.")
     return None
 
 
-# ============================================================
-# SIGNAL GENERATION
-# ============================================================
+def scan_timeframe(timeframe, data, state):
+    config = TIMEFRAMES[timeframe]
+    candles = data.get(timeframe, [])
+    bias_candles = data.get(config["bias"], [])
+    m1 = data.get("M1", [])
 
-def process_timeframe(timeframe, setup_candles, structure_candles, m1, state):
-    print(f"\nScanning {timeframe}...")
-
-    setup = find_latest_setup(
-        setup_candles,
-        structure_candles,
-        m1,
-        timeframe,
-    )
-
+    setup = find_latest_setup(candles, bias_candles, m1, timeframe)
     if setup is None:
         return
 
     side = setup["side"]
     signal = setup["signal"]
     ob = setup["ob"]
-
     entry = round((ob["low"] + ob["high"]) / 2, 2)
     reference_price = m1[-1]["close"]
-    distance = abs(reference_price - entry)
 
-    if distance > MAX_ENTRY_DISTANCE:
-        print(
-            f"{timeframe}: rejected; entry is too far from reference price. "
-            f"Entry={entry:.2f}, reference={reference_price:.2f}, "
-            f"distance={distance:.2f}."
-        )
+    if abs(reference_price - entry) > MAX_ENTRY_DISTANCE:
+        print(f"{timeframe}: entry too far from latest M1 close; skipped.")
         return
 
     if side == "BUY":
         sl = round(min(signal["low"], ob["low"]) - PRICE_BUFFER, 2)
         risk = entry - sl
         if risk <= 0:
-            print(f"{timeframe}: rejected; invalid BUY risk.")
+            print(f"{timeframe}: invalid BUY risk; skipped.")
             return
-
         tp1 = round(entry + 2 * risk, 2)
         tp2 = round(entry + 4 * risk, 2)
-        tp3_distance = max(6 * risk, 150 * PIP_SIZE)
-        tp3 = round(entry + tp3_distance, 2)
-
+        tp3 = round(entry + max(6 * risk, 150 * PIP_SIZE), 2)
     else:
         sl = round(max(signal["high"], ob["high"]) + PRICE_BUFFER, 2)
         risk = sl - entry
         if risk <= 0:
-            print(f"{timeframe}: rejected; invalid SELL risk.")
+            print(f"{timeframe}: invalid SELL risk; skipped.")
             return
-
         tp1 = round(entry - 2 * risk, 2)
         tp2 = round(entry - 4 * risk, 2)
-        tp3_distance = max(6 * risk, 150 * PIP_SIZE)
-        tp3 = round(entry - tp3_distance, 2)
+        tp3 = round(entry - max(6 * risk, 150 * PIP_SIZE), 2)
 
     key = (
         f"{timeframe}:{side}:{signal['time']}:"
         f"{setup['confirmation']['time']}"
     )
-
     if already_sent(state, key):
         print(f"{timeframe}: duplicate signal prevented.")
         return
 
-    message = format_signal(
-        timeframe=timeframe,
-        side=side,
-        entry=entry,
-        sl=sl,
-        tp1=tp1,
-        tp2=tp2,
-        tp3=tp3,
-    )
-
-    send_telegram(message)
+    send_telegram(format_signal(timeframe, side, entry, sl, tp1, tp2, tp3))
     remember_signal(state, key)
-    print(f"{timeframe}: {side} signal sent successfully.")
+    print(f"{timeframe}: {side} signal sent.")
 
-
-# ============================================================
-# MAIN SCAN
-# ============================================================
 
 def main():
-    print("\nENB Gold Sniper scan started.")
-    print(f"Market data: Yahoo Finance {SYMBOL}")
-    print("Timeframes: M5, M15, M30, 2H, 4H")
-    print("Signal mode: manual execution only.")
+    print("ENB TRADING AI started - one scan per run.")
+    print("Timeframes: M5, M15, M30, 2H, 4H.")
+    print("Schedule GitHub Actions to run every 5 minutes.")
+    print(f"Data source: Yahoo Finance {SYMBOL}")
 
+    data = get_yahoo_data()
     state = load_state()
-
-    # Fetch M1 once; it is used for entry refinement on every timeframe.
-    m1 = get_m1_candles()
-
-    # M5 retains its original M15 market-structure filter.
-    m15 = get_candles("M15")
 
     for timeframe in ("M5", "M15", "M30", "2H", "4H"):
         try:
-            setup_candles = (
-                m15 if timeframe == "M15"
-                else get_candles(timeframe)
-            )
-
-            structure_candles = m15 if timeframe == "M5" else setup_candles
-
-            process_timeframe(
-                timeframe,
-                setup_candles,
-                structure_candles,
-                m1,
-                state,
-            )
-
+            scan_timeframe(timeframe, data, state)
         except Exception as exc:
-            print(
-                f"{timeframe} scan error: "
-                f"{type(exc).__name__}: {exc}"
-            )
+            print(f"{timeframe} scan error: {type(exc).__name__}: {exc}")
 
+    print("ENB scan finished.")
 
-# ============================================================
-# CONTINUOUS RUNNER
-# ============================================================
 
 if __name__ == "__main__":
-    print("ENB GOLD SNIPER — CONTINUOUS MODE")
-    print("Market checks scheduled every 60 seconds.")
-
-    while True:
-        try:
-            main()
-        except Exception as exc:
-            print(f"SCAN ERROR: {type(exc).__name__}: {exc}")
-
-        print("Next market check in 60 seconds.")
-        time.sleep(60)
+    try:
+        main()
+    except Exception as exc:
+        print(f"BOT ERROR: {type(exc).__name__}: {exc}")
+        raise
