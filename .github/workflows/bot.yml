@@ -11,7 +11,7 @@ name: ENB Gold Sniper
       - '.github/workflows/bot.yml'
 
   schedule:
-        - cron: '* * * * *'
+    - cron: '*/5 * * * *'
 
 permissions:
   contents: write
@@ -23,6 +23,7 @@ concurrency:
 jobs:
   run-bot:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
@@ -36,9 +37,11 @@ jobs:
           python-version: '3.12'
 
       - name: Install dependencies
-        run: pip install requests yfinance
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests yfinance pandas
 
-      - name: Run ENB Gold Sniper
+      - name: Run ENB Trading AI
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -49,8 +52,10 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
           touch state.json
           git add state.json
+
           if ! git diff --cached --quiet; then
             git commit -m "Update ENB signal state"
             git push origin HEAD:main
